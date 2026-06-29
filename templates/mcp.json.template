@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "s3": {
+      "command": "__SKILL_HOME__/scripts/mcp-s3-wrapper.sh",
+      "args": [],
+      "env": {
+        "AWS_PROFILE": "payufin-prod-readonly",
+        "AWS_REGION": "ap-south-1",
+        "AWS_CLI": "aws-v2",
+        "AWS_CA_BUNDLE": "__HOME__/.aws/certs/ca-bundle.pem",
+        "MCP_S3_EXT_READONLY": "true",
+        "MCP_S3_MAX_GET_SIZE": "100MB"
+      }
+    }
+  }
+}

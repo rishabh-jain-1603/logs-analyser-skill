@@ -1,0 +1,421 @@
+# Pipeline registry — seed copy for on-call triage in pipeline repos.
+# Canonical deploy copy: ml-model-alerts/registry/pipelines.yaml
+# Sync: scripts/pull-registry.sh
+
+schema_version: "2.0"
+validated_at: "2026-06-29"
+
+environment:
+  region: ap-south-1
+  account_id: "593537320251"
+  aws_profile: payufin-prod-readonly
+  sso_portal: https://d-9f67750fc2.awsapps.com/start
+
+# ─── Shared S3 layout (Cursor discovery + URI templates) ─────────────────────
+
+s3:
+  path_templates:
+    airflow_task_log: >-
+      s3://lake-prod-airflow-on-eks-logs/airflow-logs/dag_id={dag_id}/run_id={run_id}/task_id={task_id}/attempt={try_number}.log
+    emr_driver_stderr: >-
+      s3://emr-on-eks-lake-prod/logs/{virtual_cluster_id}/jobs/{emr_job_id}/containers/spark-{emr_job_id}/spark-{emr_job_id}-driver/stderr.gz
+    emr_driver_stdout: >-
+      s3://emr-on-eks-lake-prod/logs/{virtual_cluster_id}/jobs/{emr_job_id}/containers/spark-{emr_job_id}/spark-{emr_job_id}-driver/stdout.gz
+    emr_executor_stderr: >-
+      s3://emr-on-eks-lake-prod/logs/{virtual_cluster_id}/jobs/{emr_job_id}/containers/spark-{emr_job_id}/spark-{emr_job_id}-exec-{n}/stderr.gz
+    emr_control_logs: >-
+      s3://emr-on-eks-lake-prod/logs/{virtual_cluster_id}/jobs/{emr_job_id}/control-logs/
+    emr_job_metadata: >-
+      s3://emr-on-eks-lake-prod/logs/{virtual_cluster_id}/jobs/{emr_job_id}/job-metadata.log
+    emr_ds_team_driver: >-
+      s3://emr-on-eks-lake-prod/logs/{cluster_hash}/ds-team/.../containers/.../driver/stderr.gz
+
+  buckets:
+    airflow_task_logs:
+      bucket: lake-prod-airflow-on-eks-logs
+      prefix: airflow-logs
+      purpose: Tier 1 — Airflow task logs (+ K8s pod stdout for Type B)
+    emr_driver_logs:
+      bucket: emr-on-eks-lake-prod
+      prefix: logs
+      purpose: Tier 2 — EMR Spark driver stdout/stderr (Type A root cause)
+    sandbox_testing:
+      bucket: emr-on-eks-notebooks
+      prefix: data-engineer-workspace/{engineer_username}/
+      note: Sandbox only — prod logs in lake-prod-airflow-on-eks-logs
+    ml_data:
+      - bucket: lake-prod-ml-platform
+        purpose: Feature/score artifacts
+      - bucket: ds-lake-prod-test-s3
+        purpose: ml-predue dev collection paths
+      - bucket: lake-prod-cashloans-ds-scores-bucket
+        purpose: Prescreen CIBIL features (ml-predue)
+
+  virtual_clusters:
+    - id: rajcglq4x4nx11sioonen1zxr
+      note: Primary VC — affluence, BRE, RCMv3/lightyears
+    - id: i5n681siyirh17uyp4w6nuw70
+      note: Alternate layout under ds-team/.../endpoints/...
+
+  prod_pod_templates:
+    bucket: emr-on-eks-lake-prod
+    prefix: templates/
+    paths:
+      - s3://emr-on-eks-lake-prod/templates/driver_pod_template.yaml
+      - s3://emr-on-eks-lake-prod/templates/executor_pod_template_affluence.yaml
+      - s3://emr-on-eks-lake-prod/templates/executor_pod_template_primary.yaml
+
+  notebook_pod_templates:
+    bucket: emr-on-eks-notebooks
+    prefix: notebook-pod-template/
+    paths:
+      - s3://emr-on-eks-notebooks/notebook-pod-template/driver-graviton.yaml
+      - s3://emr-on-eks-notebooks/notebook-pod-template/executor-graviton.yaml
+
+  other_locations:
+    dag_sync_affluence: s3://payufin-central-orchestration/ml-affluence-elig/
+    dag_sync_predue: s3://payufin-central-orchestration/ml-predue/
+    sandbox_workspace: s3://emr-on-eks-notebooks/data-engineer-workspace/{user}/
+    athena_results: s3://sandbox-payments-data-transfer/athena-results/
+
+  discovery:
+    airflow_grep_emr_ids: "Start Job Run success - Job Id"
+    airflow_grep_vc: virtual cluster id
+    airflow_grep_entrypoint: entryPoint
+    sort_newest: last_modified descending
+    emr_upload_lag_minutes: 2
+    list_dag_runs: "prefix=airflow-logs/dag_id={dag_id}/"
+    list_tasks_in_run: "prefix=airflow-logs/dag_id={dag_id}/run_id={run_id}/"
+
+discovery_steps:
+  missing_run_id:
+    - List airflow-logs/dag_id={dag_id}/ and pick latest run_id= by last_modified or scheduled__ timestamp
+  missing_emr_job_id:
+    - Fetch Airflow log; grep "Job Id" and "virtual cluster id"
+  driver_path_unknown:
+    - List logs/{vc_id}/jobs/{job_id}/ recursively; prefer *-driver/stderr.gz
+  need_previous_run:
+    - List run_id= siblings under dag_id=; sort scheduled__ timestamp; fetch earlier attempt=N.log
+  containers_empty:
+    - Retry list after 30s (up to 3x) — EMR uploads driver logs ~2 min after job end
+  gzip:
+    - s3_get_object then gunzip locally before parsing
+
+# ─── Pipelines ───────────────────────────────────────────────────────────────
+
+pipelines:
+
+  # ── ml-affluence-elig (Type A — EMR PySpark) ───────────────────────────────
+
+  affluence_eligibility:
+    model_name: affluence_eligibility
+    dag_id: affluence_eligibility_pipeline
+    description: Affluence Eligibility ML Pipeline
+    dag_ids_detail:
+      primary: affluence_eligibility_pipeline
+      alternates:
+        - affluence_eligibility_pipeline_emr
+        - Affluence-Score
+    schedule: "0 14 1 * *"
+    dag_source_prod: DAGS_FOLDER/ml-affluence-elig/dags/affluence_elig_dag.py
+
+    default_channels:
+      teams:
+        - name: ML-Model-Alerts
+          webhook_url: ${TEAMS_WEBHOOK_URL}
+
+    alert_rules:
+      preprocess-eligibility-data:
+        on_success: false
+        on_failure: true
+      compute-all-features:
+        on_success: false
+        on_failure: true
+      compute-lifetime-features:
+        on_success: false
+        on_failure: true
+      merge-all-features:
+        on_success: false
+        on_failure: true
+      compute-affluence-scores:
+        on_success: true
+        on_failure: true
+
+    global_settings:
+      enabled: true
+      throttle_minutes: 5
+      retry_on_failure: 3
+
+    triage:
+      enabled: true
+      compute_type: emr_spark
+      github_repo: payufin-data-services/ml-affluence-elig
+      local_code_path: .
+      oncall_mention: ml-oncall-engineer
+      context_bucket: emr-on-eks-lake-prod
+      context_paths:
+        infra_paths:
+          - s3://emr-on-eks-lake-prod/templates/driver_pod_template.yaml
+          - s3://emr-on-eks-lake-prod/templates/executor_pod_template_affluence.yaml
+          - s3://emr-on-eks-notebooks/notebook-pod-template/driver-graviton.yaml
+          - s3://emr-on-eks-notebooks/notebook-pod-template/executor-graviton.yaml
+      s3_airflow_logs:
+        bucket: lake-prod-airflow-on-eks-logs
+        prefix: airflow-logs
+      s3_emr_driver_logs:
+        bucket: emr-on-eks-lake-prod
+      entry_point_path_map:
+        "/opt/affluence_elig/src/preprocessing/raw_elig_preprocessing_emr.py": src/preprocessing/raw_elig_preprocessing.py
+        "/opt/affluence_elig/src/features/compute_all_features_emr.py": src/features/compute_all_features.py
+        "/opt/affluence_elig/src/features/lifetime_features_emr.py": src/features/lifetime_features.py
+        "/opt/affluence_elig/src/features/merge_features.py": src/features/merge_features.py
+        "/opt/affluence_elig/src/scoring/affluence_scoring.py": src/scoring/affluence_scoring.py
+        "/opt/affluence_elig/cache/update_postgres_cache.py": cache/update_postgres_cache.py
+        "/opt/spark/merge.py": src/features/merge_features.py
+      task_script_map:
+        preprocess-eligibility-data: src/preprocessing/raw_elig_preprocessing.py
+        compute-all-features: src/features/compute_all_features.py
+        compute-lifetime-features: src/features/lifetime_features.py
+        merge-all-features: src/features/merge_features.py
+        compute-affluence-scores: src/scoring/affluence_scoring.py
+        update-postgres-cache: cache/update_postgres_cache.py
+      image_to_repo:
+        "593537320251.dkr.ecr.ap-south-1.amazonaws.com/affluence-elig:emr": payufin-data-services/ml-affluence-elig
+        "593537320251.dkr.ecr.ap-south-1.amazonaws.com/affluence-elig:latest": payufin-data-services/ml-affluence-elig
+      emr:
+        virtual_cluster_id_default: rajcglq4x4nx11sioonen1zxr
+      runbooks:
+        data_dependency: "Verify upstream tasks wrote S3 data for execution_date={execution_date}."
+        infra: "Check EMR IAM role, virtual cluster, and bucket policies."
+        code_error: "Inspect traceback file; check entry_point_path_map in registry/pipelines.yaml."
+
+    operator_prod: EmrContainerOperator
+    emr:
+      virtual_cluster_id: rajcglq4x4nx11sioonen1zxr
+      config_template_prod: fraud
+      image_prod: 593537320251.dkr.ecr.ap-south-1.amazonaws.com/affluence-elig:emr
+      image_repo: 593537320251.dkr.ecr.ap-south-1.amazonaws.com/affluence-elig:latest
+      entry_point_args: ["-rdt", "{{ next_ds }}", "-env", "prod"]
+
+    tasks:
+      - task_id: preprocess-eligibility-data
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/src/preprocessing/raw_elig_preprocessing_emr.py
+        repo_script: src/preprocessing/raw_elig_preprocessing.py
+      - task_id: compute-all-features
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/src/features/compute_all_features_emr.py
+        repo_script: src/features/compute_all_features.py
+        notes: High retry rate observed (28 attempts on 2026-05 run)
+      - task_id: compute-lifetime-features
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/src/features/lifetime_features_emr.py
+        repo_script: src/features/lifetime_features.py
+      - task_id: merge-all-features
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/src/features/merge_features.py
+        repo_script: src/features/merge_features.py
+      - task_id: compute-affluence-scores
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/src/scoring/affluence_scoring.py
+        repo_script: src/scoring/affluence_scoring.py
+      - task_id: update-postgres-cache
+        operator: EmrContainerOperator
+        entry_point_prod: local:///opt/affluence_elig/cache/update_postgres_cache.py
+        repo_script: cache/update_postgres_cache.py
+
+    data_s3:
+      outputs_base: s3://lake-prod-ml-platform/affluence_elig/{run_date}/
+      preprocess: "{outputs_base}/preprocessed/elig_data.parquet"
+      features: "{outputs_base}/features/{feature_type}_features.parquet"
+      scores: "{outputs_base}/scores/affluence_scores.parquet"
+      inputs_hardcoded:
+        - s3a://trusted-luna-prod/lazypaydumpevents_hourly/secureapp/userEligibilityDump/
+        - s3a://refined-luna-prod/luna_lazypaydump/spectrum_lazypayeligibilitydump/
+      mappings:
+        - s3://lake-prod-ds-projects/anshul_gupta/affluence/df_mid_name_mapping.parquet
+
+    known_failures:
+      - task_id: compute-all-features
+        run_id: scheduled__2026-05-01T14:00:00+00:00
+        try_number: 26
+        emr_job_id: "000000037lnkbg1mer2"
+        virtual_cluster_id: rajcglq4x4nx11sioonen1zxr
+        error_type: infra
+        error_class: org.apache.spark.SparkException
+        summary: >-
+          Spark driver lost CoarseGrainedScheduler (executor disconnect / shuffle instability).
+          Succeeded on attempt 28.
+        fixes:
+          - Check executor pod stability via infra pod templates
+          - Review spark.sql.shuffle.partitions=2000 and executor memory
+          - Retry task (historically succeeds after infra transient)
+
+  # ── ml-predue (Type B — K8s Python) ─────────────────────────────────────────
+
+  ml_predue:
+    model_name: ml_predue
+    dag_id: ml_predue_dag
+    description: ML Pre-Due Collection Risk Pipeline
+    schedule: "10 0 24 * *"
+
+    default_channels:
+      teams:
+        - name: ML-Model-Alerts
+          webhook_url: ${TEAMS_WEBHOOK_URL}
+
+    alert_rules:
+      model_base_pull:
+        on_success: false
+        on_failure: true
+      nach_loans_ins_raw_data_pull:
+        on_success: false
+        on_failure: true
+      ins_preprocessing:
+        on_success: false
+        on_failure: true
+      repay_preprocessing:
+        on_success: false
+        on_failure: true
+      ins_feature_creation:
+        on_success: false
+        on_failure: true
+      repay_feature_creation:
+        on_success: false
+        on_failure: true
+      model_scoring:
+        on_success: false
+        on_failure: true
+
+    global_settings:
+      enabled: true
+      throttle_minutes: 5
+      retry_on_failure: 3
+
+    triage:
+      enabled: true
+      compute_type: k8s_python
+      github_repo: payufin-data-services/ml-predue
+      local_code_path: .
+      oncall_mention: ml-oncall-engineer
+      s3_airflow_logs:
+        bucket: lake-prod-airflow-on-eks-logs
+        prefix: airflow-logs
+      container_path_prefixes:
+        - /app
+        - /home/cam_v4_user/ml-predue
+      task_script_map:
+        model_base_pull: model_base_pipeline/model_base_pull.py
+        nach_loans_ins_raw_data_pull: raw_data_pull_pipeline/raw_data_pull.py
+        ins_preprocessing: features_pipeline/Installment_features_pipeline/ins_preprocessing.py
+        repay_preprocessing: features_pipeline/Repayment_features_pipeline/repay_preprocessing.py
+        ins_feature_creation: features_pipeline/Installment_features_pipeline/ins_feature_creation.py
+        repay_feature_creation: features_pipeline/Repayment_features_pipeline/repay_feature_creation.py
+        model_scoring: model_scoring/model_score_assignment.py
+      runtime_path_map:
+        "/app/model_base_pipeline/model_base_pull.py": model_base_pipeline/model_base_pull.py
+        "/app/raw_data_pull_pipeline/raw_data_pull.py": raw_data_pull_pipeline/raw_data_pull.py
+        "/app/features_pipeline/Installment_features_pipeline/ins_preprocessing.py": features_pipeline/Installment_features_pipeline/ins_preprocessing.py
+        "/app/features_pipeline/Repayment_features_pipeline/repay_preprocessing.py": features_pipeline/Repayment_features_pipeline/repay_preprocessing.py
+        "/app/features_pipeline/Installment_features_pipeline/ins_feature_creation.py": features_pipeline/Installment_features_pipeline/ins_feature_creation.py
+        "/app/features_pipeline/Repayment_features_pipeline/repay_feature_creation.py": features_pipeline/Repayment_features_pipeline/repay_feature_creation.py
+        "/app/model_scoring/model_score_assignment.py": model_scoring/model_score_assignment.py
+      image_to_repo:
+        "593537320251.dkr.ecr.ap-south-1.amazonaws.com/ml-predue:latest": payufin-data-services/ml-predue
+      data_buckets:
+        - ds-lake-prod-test-s3
+        - lake-prod-ml-platform
+      runbooks:
+        data_dependency: "Verify upstream task wrote S3 prefix for score_date={score_date}."
+        infra: "Check PostgreSQL/Athena connectivity, Vault credentials, K8s pod OOM, IAM role for S3."
+        code_error: "Inspect traceback in model_scoring/ or features_pipeline/; check score_date argument."
+
+    operator: KubernetesPodOperator
+    image: 593537320251.dkr.ecr.ap-south-1.amazonaws.com/ml-predue:latest
+    namespace: airflow
+    working_dir: /home/cam_v4_user/ml-predue
+    emr_driver_logs: false
+
+    tasks:
+      - task_id: model_base_pull
+        script: model_base_pipeline/model_base_pull.py
+      - task_id: model_scoring
+        script: model_scoring/model_score_assignment.py
+
+    log_pattern:
+      operator_line: "Executing <Task(KubernetesPodOperator): {task_id}>"
+      pod_stdout: "{pod_manager.py:NNN} INFO - INFO:__main__:..."
+      traceback: "last Traceback block in same attempt=N.log"
+
+    data_s3:
+      dev_bucket: ds-lake-prod-test-s3
+      prod_bucket: lake-prod-ml-platform
+      scores: s3://lake-prod-ml-platform/collection/scores/live_scoring/{score_date}/
+
+    known_failures:
+      - task_id: model_scoring
+        run_id: scheduled__2026-03-24T00:10:00+00:00
+        error_type: code_error_or_data_dependency
+        summary: Pod exit failure — check prescreen model artifact path for score_date
+
+  # ── Reference pipelines (alert rules TBD when wired to ml-model-alerts) ───
+
+  bre_features:
+    model_name: bre_features
+    dag_id: BRE-Features
+    dag_ids_detail:
+      primary: BRE-Features
+      alternates: [BRE-Features-emr]
+    compute_type: emr_spark
+    github_repo: payufin-data-services/ml-tc-bre
+    local_code_path: ../ml-tc-bre
+    triage:
+      enabled: false
+      compute_type: emr_spark
+      github_repo: payufin-data-services/ml-tc-bre
+      s3_airflow_logs:
+        bucket: lake-prod-airflow-on-eks-logs
+        prefix: airflow-logs
+      s3_emr_driver_logs:
+        bucket: emr-on-eks-lake-prod
+      emr:
+        virtual_cluster_id_default: rajcglq4x4nx11sioonen1zxr
+
+  rcm_v3_lightyears:
+    model_name: rcm_v3_lightyears
+    dag_id: rcm_v3
+    dag_ids_detail:
+      primary: rcm_v3
+      alternates: [rcm_v3_emr, rcm_v3_emr_spark, collection_rcm_dag]
+    compute_type: emr_spark
+    github_repo: payufin-data-services/ml-lightyears
+    image_hint: ml-lightyears
+    triage:
+      enabled: false
+      compute_type: emr_spark
+      github_repo: payufin-data-services/ml-lightyears
+      s3_airflow_logs:
+        bucket: lake-prod-airflow-on-eks-logs
+        prefix: airflow-logs
+      s3_emr_driver_logs:
+        bucket: emr-on-eks-lake-prod
+      emr:
+        virtual_cluster_id_default: rajcglq4x4nx11sioonen1zxr
+
+  cam_v4:
+    model_name: cam_v4
+    dag_id: CAMv4_features_dag
+    dag_ids_detail:
+      primary: CAMv4_features_dag
+      alternates: [CAMv4_scoring_dag]
+    compute_type: emr_spark
+    triage:
+      enabled: false
+      compute_type: emr_spark
+      s3_airflow_logs:
+        bucket: lake-prod-airflow-on-eks-logs
+        prefix: airflow-logs
+      s3_emr_driver_logs:
+        bucket: emr-on-eks-lake-prod
+      emr:
+        virtual_cluster_id_default: rajcglq4x4nx11sioonen1zxr
