@@ -3,7 +3,7 @@
 #
 # Run from the pipeline repo that failed (code already cloned):
 #   cd ml-affluence-elig
-#   curl -fsSL https://raw.githubusercontent.com/payufin-data-services/logs-analyser/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/rishabh-jain-1603/logs-analyser-skill/main/install.sh | bash
 #
 # Or with explicit path:
 #   ./install.sh /path/to/ml-affluence-elig
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 SKILL_NAME="logs-analyser"
-REPO_URL="${LOGS_ANALYSER_REPO:-https://github.com/payufin-data-services/logs-analyser.git}"
+REPO_URL="${LOGS_ANALYSER_REPO:-https://github.com/rishabh-jain-1603/logs-analyser-skill.git}"
 BRANCH="${LOGS_ANALYSER_BRANCH:-main}"
 INSTALL_GLOBAL=0
 PROJECT_DIR=""

@@ -2,13 +2,14 @@
 
 PayU Fin ML pipeline on-call triage. Install into the **pipeline repo** where you fix code. All scripts live in this repo under `scripts/`.
 
+**Repo:** https://github.com/rishabh-jain-1603/logs-analyser-skill  
 **Separate from [ml-model-alerts](https://github.com/payufin-data-services/ml-model-alerts)** (deployed alert service only).
 
 ## Install (once per pipeline repo)
 
 ```bash
 cd ml-affluence-elig   # or ml-predue, etc.
-curl -fsSL https://raw.githubusercontent.com/payufin-data-services/logs-analyser/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rishabh-jain-1603/logs-analyser-skill/main/install.sh | bash
 ```
 
 Or from a local clone of this repo:
@@ -30,19 +31,11 @@ Copies into `.cursor/skills/logs-analyser/` in the pipeline repo. Configures `~/
 
 ```
 logs-analyser-skill/
-├── SKILL.md                 # Cursor skill (agent instructions)
-├── install.sh               # Install into pipeline repo
-├── reference.md             # Full triage playbook
-├── registry/pipelines.yaml  # Pipeline/log map (evolves per project)
-├── scripts/
-│   ├── install.sh           # Docker + AWS SSO + MCP setup
-│   ├── oncall-shift.sh      # Shift SSO refresh
-│   ├── mcp-s3-wrapper.sh    # S3 MCP Docker launcher
-│   ├── setup-mcp.sh         # Write ~/.cursor/mcp.json
-│   ├── pull-registry.sh     # Sync registry from ml-model-alerts deploy
-│   ├── fix-aws-ssl.sh
-│   ├── configure-aws-sso.sh
-│   └── install-aws-cli-v2.sh
+├── SKILL.md
+├── install.sh
+├── reference.md
+├── registry/pipelines.yaml
+├── scripts/          # install, oncall-shift, mcp-s3-wrapper, pull-registry, …
 └── templates/mcp.json.template
 ```
 
@@ -50,17 +43,13 @@ logs-analyser-skill/
 
 `.cursor/skills/logs-analyser/reports/{pipeline}_{task}_{date}.md` in the pipeline repo.
 
-## Publish / update
-
-This repo is the distribution source. Push to `payufin-data-services/logs-analyser` (or your fork) so the `curl` install URL works.
-
-Re-install to update scripts without losing local registry/reports:
+## Update skill
 
 ```bash
 cd ml-affluence-elig
-curl -fsSL https://raw.githubusercontent.com/payufin-data-services/logs-analyser/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rishabh-jain-1603/logs-analyser-skill/main/install.sh | bash
 ```
 
 ## Related
 
-- **ml-model-alerts** — Airflow → Teams copy block (EKS, no Cursor files)
+- **ml-model-alerts** — Airflow → Teams copy block (registry canonical source for `pull-registry.sh`)
